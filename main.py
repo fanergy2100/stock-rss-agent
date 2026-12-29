@@ -26,7 +26,7 @@ if NOVITA_API_KEY:
 # =========================
 NOVITA_URL = "https://api.novita.ai/openai/v1/chat/completions"
 MODEL = os.getenv("NOVITA_MODEL", "qwen/qwen-2.5-72b-instruct")
-
+print("当前使用模型：", MODEL)
 RSS_SOURCES = [
     {"name": "SCMP", "url": "https://www.scmp.com/rss/feed"},
     {"name": "CNBC", "url": "https://www.cnbc.com/id/100003114/device/rss/rss.html"},
