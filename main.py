@@ -1,174 +1,344 @@
-import feedparser
-import requests
-import json
+import os
+import sys
 import time
 import smtplib
+import requests
+import feedparser
 from email.mime.text import MIMEText
-from email.utils import formatdate
-import os
-from urllib.parse import quote
+from email.header import Header
+
+# =========================
+# 环境变量读取
+# =========================
+NOVITA_API_KEY = os.getenv("NOVITA_API_KEY", "").strip()
+GMAIL_USER = os.getenv("GMAIL_USER", "").strip()
+GMAIL_APP_PASSWORD = os.getenv("GMAIL_APP_PASSWORD", "").strip()
+TARGET_EMAIL = os.getenv("TARGET_EMAIL", "").strip()
+
+# 诊断日志：不要打印完整密钥
 print("NOVITA_API_KEY 是否存在：", bool(NOVITA_API_KEY))
 if NOVITA_API_KEY:
     print("密钥前缀：", NOVITA_API_KEY[:6])
     print("密钥长度：", len(NOVITA_API_KEY))
-# Cloudflare RSS代理
-PROXY_PREFIX = "https://rss-proxy-stock.fanergy.workers.dev/proxy?url="
 
-# ========== 配置区 ==========
-# 目标标的列表
-TARGET_STOCKS = [
-    "中国海洋石油", "腾讯", "心动公司", "PDD",
-    "Meta", "宁德时代", "Google", "TSM", "紫金矿业", "Amazon"
+# =========================
+# 配置
+# =========================
+NOVITA_URL = "https://api.novita.ai/openai/v1/chat/completions"
+MODEL = os.getenv("NOVITA_MODEL", "qwen/qwen-2.5-72b-instruct")
+
+RSS_SOURCES = [
+    {"name": "SCMP", "url": "https://www.scmp.com/rss/feed"},
+    {"name": "CNBC", "url": "https://www.cnbc.com/id/100003114/device/rss/rss.html"},
+    {"name": "MarketWatch", "url": "https://feeds.marketwatch.com/marketwatch/topstories/"},
+    {"name": "Seeking Alpha", "url": "https://seekingalpha.com/feed.xml"},
+    {"name": "TechCrunch", "url": "https://techcrunch.com/feed/"},
+    {"name": "FT", "url": "https://www.ft.com/rss/home"},
 ]
-RELEVANCE_THRESHOLD = 6  # 相关性阈值 >=6才保留
-# Novita API
-NOVITA_API_KEY = os.getenv("sk_6P943c7in57M8lrkSvo67z84jL8vn2wuyDXflJUyv3E")
-MODEL_NAME = "qwen/qwen3.8-max"
-API_URL = "https://api.novita.ai/openai/v1/chat/completions"
-# Gmail 邮件配置
-MAIL_USER = os.getenv("fanergy2100")
-MAIL_PASS = os.getenv("ermouxqxinltvmtm")
-TARGET_EMAIL = os.getenv("fanergy@qq.com")
-# RSS源列表：原有稳定源 + 新增宏观/券商简讯/港股中文源
-RSS_FEEDS = [
-    # 原有
-    {"name":"SCMP","url":"https://www.scmp.com/rss/feed"},
-    {"name":"Reuters China","url":"https://www.reutersagency.com/feed/?taxonomy=best-sectors&post_type=best&topic=china"},
-    {"name":"TechCrunch","url":"https://techcrunch.com/feed/"},
-    {"name":"Bloomberg Economy","url":"https://www.bloomberg.com/politics/feeds/economy.rss"},
-    {"name":"FT Companies","url":"https://www.ft.com/rss/companies"},
-    {"name":"AAStocks","url":"https://www.aastocks.com/rss/analysis.xml"},
-    {"name":"China Daily Business","url":"https://www.chinadaily.com.cn/rss/business.xml"},
 
-    # 新增
-    {"name":"CNBC Business","url":"https://www.cnbc.com/id/100003114/device/rss/rss.html"},
-    {"name":"MarketWatch MarketPulse","url":"https://feeds.marketwatch.com/marketwatch/marketpulse/"},
-    {"name":"Seeking Alpha News","url":"https://seekingalpha.com/feed.xml"}
-]
-# 本地缓存，用于新闻去重（单次运行内去重）
-seen_links = set()
-# ============================
+MAX_ITEMS_PER_SOURCE = 50
+AI_TIMEOUT = 90
+AI_RETRY_TIMES = 3
+AI_RETRY_SLEEP = 5
+RSS_TIMEOUT = 30
+RELEVANCE_THRESHOLD = 6
+
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (GitHub Actions RSS Agent; contact: your-email@example.com)"
+}
 
 
-def call_llm_analysis(title, summary):
-    """调用Novita大模型，返回：匹配标的、相关性分数、情绪、原文摘要"""
-    sys_prompt = f"""
-你是专业港股/美股投研分析师。
-标的列表：{TARGET_STOCKS}
-任务：分析这篇新闻/研报简讯标题+摘要。输出严格JSON，不要额外文字。
-输出字段：
-1. matched_stock：只返回【相关性最高的单个标的名称】，无匹配填null
-2. relevance_score：0~10整数，10=极强相关
-3. sentiment：positive / neutral / negative
-4. brief_summary：中文简短摘要，50字以内
-规则：
-- 资讯类型包含：公司新闻、券商投行观点、行业数据、进出口、消费PMI、行业协会公告
-- 只选一个最相关标的；无关则matched_stock=null，分数0
-- 相关性≥6才属于有效资讯
+def check_env():
+    """检查必需环境变量。"""
+    missing = []
+
+    if not NOVITA_API_KEY:
+        missing.append("NOVITA_API_KEY")
+    if not GMAIL_USER:
+        missing.append("GMAIL_USER")
+    if not GMAIL_APP_PASSWORD:
+        missing.append("GMAIL_APP_PASSWORD")
+    if not TARGET_EMAIL:
+        missing.append("TARGET_EMAIL")
+
+    if missing:
+        print("缺少以下环境变量：", ", ".join(missing))
+        print("请在 GitHub Secrets 或工作流 env 中配置。")
+        sys.exit(1)
+
+
+def fetch_rss(source):
+    """抓取单个 RSS 源。"""
+    print(f"【源】{source}")
+
+    try:
+        response = requests.get(
+            source["url"],
+            headers=HEADERS,
+            timeout=RSS_TIMEOUT
+        )
+        response.raise_for_status()
+    except Exception as e:
+        print(f"RSS 抓取失败：{source['name']}，错误：{e}")
+        return []
+
+    try:
+        feed = feedparser.parse(response.content)
+    except Exception as e:
+        print(f"RSS 解析失败：{source['name']}，错误：{e}")
+        return []
+
+    items = []
+    for entry in feed.entries[:MAX_ITEMS_PER_SOURCE]:
+        title = getattr(entry, "title", "").strip()
+        link = getattr(entry, "link", "").strip()
+        summary = getattr(entry, "summary", "").strip()
+        published = getattr(entry, "published", "").strip()
+
+        if not title:
+            continue
+
+        items.append({
+            "source": source["name"],
+            "title": title,
+            "link": link,
+            "summary": summary[:1000],
+            "published": published
+        })
+
+    print(f"共{len(items)}条资讯")
+    return items
+
+
+def call_novita(item):
+    """调用 Novita 分析单条资讯，带重试和超时。"""
+    prompt = f"""
+你是一名专业的金融市场分析师。请判断下面这条资讯是否与以下主题高度相关：
+港股、中概股、美股、油气、高股息、公募基金、社保基金、年金、A股周期、AI、半导体、自动化投研、宏观经济。
+
+请只输出 JSON，不要输出额外文字，格式如下：
+{{
+  "relevance": 0到10的整数,
+  "reason": "简短说明相关性理由",
+  "summary": "用中文概括核心内容，不超过120字"
+}}
+
+资讯来源：{item['source']}
+标题：{item['title']}
+发布时间：{item.get('published', '')}
+摘要：{item.get('summary', '')}
+链接：{item['link']}
 """
-    user_content = f"标题：{title}\n摘要：{summary}"
+
     payload = {
-        "model": MODEL_NAME,
+        "model": MODEL,
         "messages": [
-            {"role": "system", "content": sys_prompt},
-            {"role": "user", "content": user_content}
+            {
+                "role": "system",
+                "content": "你是严谨的金融资讯筛选助手，只输出合法 JSON。"
+            },
+            {
+                "role": "user",
+                "content": prompt
+            }
         ],
-        "temperature": 0.2
+        "temperature": 0.2,
+        "max_tokens": 800
     }
+
     headers = {
         "Authorization": f"Bearer {NOVITA_API_KEY}",
         "Content-Type": "application/json"
     }
-    try:
-        resp = requests.post(API_URL, json=payload, timeout=30, headers=headers)
-        resp.raise_for_status()
-        data = resp.json()
-        raw = data["choices"][0]["message"]["content"].strip()
-        # 清洗markdown代码块标记
-        if raw.startswith("```json"):
-            raw = raw.replace("```json", "").replace("```", "").strip()
-        return json.loads(raw)
-    except Exception as e:
-        print(f"AI分析失败: {str(e)}")
+
+    last_error = None
+
+    for attempt in range(1, AI_RETRY_TIMES + 1):
+        try:
+            response = requests.post(
+                NOVITA_URL,
+                headers=headers,
+                json=payload,
+                timeout=AI_TIMEOUT
+            )
+
+            if response.status_code == 401:
+                print("AI分析失败：401 Unauthorized，密钥无效或未正确传入。")
+                return None
+
+            if response.status_code == 403:
+                print("AI分析失败：403 Forbidden，可能没有模型调用权限或余额/权限受限。")
+                return None
+
+            if response.status_code == 404:
+                print(f"AI分析失败：404 Not Found，模型可能不存在：{MODEL}")
+                return None
+
+            if response.status_code == 429:
+                print(f"AI分析失败：429 限流，第{attempt}次重试。")
+                time.sleep(AI_RETRY_SLEEP * attempt)
+                continue
+
+            response.raise_for_status()
+            data = response.json()
+
+            content = data["choices"][0]["message"]["content"]
+            return content
+
+        except requests.exceptions.Timeout:
+            last_error = "请求超时"
+            print(f"AI请求超时，第{attempt}次重试。")
+        except requests.exceptions.RequestException as e:
+            last_error = str(e)
+            print(f"AI请求异常，第{attempt}次重试：{e}")
+        except Exception as e:
+            last_error = str(e)
+            print(f"AI响应解析失败，第{attempt}次重试：{e}")
+
+        if attempt < AI_RETRY_TIMES:
+            time.sleep(AI_RETRY_SLEEP)
+
+    print(f"AI分析最终失败：{last_error}")
+    return None
+
+
+def parse_ai_result(content):
+    """解析 AI 返回的 JSON。"""
+    if not content:
         return None
-def fetch_rss(feed_item):
-    print(f"\n【源】{feed_item}")
+
+    text = content.strip()
+
+    # 兼容模型偶尔使用 ```json 包裹的情况
+    if text.startswith("```"):
+        text = text.replace("```json", "").replace("```", "").strip()
+
     try:
-        feed_url = feed_item["url"]
-        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"}
-        # RSS抓取走Cloudflare代理
-        proxy_url = PROXY_PREFIX + quote(feed_url, safe='')
-        res = requests.get(proxy_url, timeout=(8,15), headers=headers)
-        res.raise_for_status()
-        feed = feedparser.parse(res.text)
-        entries = feed.entries
-        print(f"共{len(entries)}条资讯")
-        return entries
+        import json
+        result = json.loads(text)
+        relevance = int(result.get("relevance", 0))
+        reason = str(result.get("reason", "")).strip()
+        summary = str(result.get("summary", "")).strip()
+
+        return {
+            "relevance": relevance,
+            "reason": reason,
+            "summary": summary
+        }
     except Exception as e:
-        print(f"⚠️ 该源抓取失败: {str(e)}")
-        return []
-def send_email(markdown_content):
-    msg = MIMEText(markdown_content, "plain", "utf-8")
-    msg["Subject"] = "【每日投研RSS简报】"
-    msg["From"] = MAIL_USER
-    msg["To"] = TARGET_EMAIL
-    msg["Date"] = formatdate(localtime=True)
-    with smtplib.SMTP_SSL("smtp.gmail.com", 465) as smtp:
-        smtp.login(MAIL_USER, MAIL_PASS)
-        smtp.send_message(msg)
-    print("✅ 简报邮件发送完成")
+        print(f"AI JSON 解析失败：{e}")
+        print("原始返回：", text[:500])
+        return None
+
+
+def analyze_items(items):
+    """逐条分析资讯，保留达到阈值的内容。"""
+    selected = []
+
+    for index, item in enumerate(items, start=1):
+        print(f"分析第 {index}/{len(items)} 条：{item['title'][:80]}")
+
+        ai_content = call_novita(item)
+        if not ai_content:
+            continue
+
+        parsed = parse_ai_result(ai_content)
+        if not parsed:
+            continue
+
+        relevance = parsed["relevance"]
+        print(f"相关性评分：{relevance}")
+
+        if relevance >= RELEVANCE_THRESHOLD:
+            selected.append({
+                **item,
+                "relevance": relevance,
+                "reason": parsed["reason"],
+                "ai_summary": parsed["summary"]
+            })
+
+    selected.sort(key=lambda x: x.get("relevance", 0), reverse=True)
+    return selected
+
+
+def build_email_html(selected):
+    """生成邮件 HTML。"""
+    if not selected:
+        return """
+        <html>
+        <body>
+            <h2>今日未筛选到高相关资讯</h2>
+            <p>RSS 抓取和 AI 分析已完成，但没有资讯达到相关性阈值。</p>
+        </body>
+        </html>
+        """
+
+    rows = []
+    for i, item in enumerate(selected, start=1):
+        rows.append(f"""
+        <tr>
+            <td style="padding:10px;border-bottom:1px solid #ddd;vertical-align:top;">
+                <strong>{i}. {item['title']}</strong><br>
+                <span style="color:#666;">来源：{item['source']}｜评分：{item['relevance']}</span><br>
+                <span style="color:#333;">{item['ai_summary']}</span><br>
+                <span style="color:#888;">相关性理由：{item['reason']}</span><br>
+                <a href="{item['link']}">查看原文</a>
+            </td>
+        </tr>
+        """)
+
+    return f"""
+    <html>
+    <body>
+        <h2>股票 RSS 每日精选</h2>
+        <p>共筛选出 {len(selected)} 条高相关资讯。</p>
+        <table style="width:100%;border-collapse:collapse;">
+            {''.join(rows)}
+        </table>
+    </body>
+    </html>
+    """
+
+
+def send_email(selected):
+    """通过 Gmail SMTP 发送邮件。"""
+    subject = f"股票 RSS 每日精选：{len(selected)} 条高相关资讯"
+    html = build_email_html(selected)
+
+    message = MIMEText(html, "html", "utf-8")
+    message["From"] = Header(GMAIL_USER, "utf-8")
+    message["To"] = Header(TARGET_EMAIL, "utf-8")
+    message["Subject"] = Header(subject, "utf-8")
+
+    try:
+        server = smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30)
+        server.login(GMAIL_USER, GMAIL_APP_PASSWORD)
+        server.sendmail(GMAIL_USER, [TARGET_EMAIL], message.as_string())
+        server.quit()
+        print("✅ 简报邮件发送完成")
+    except Exception as e:
+        print(f"邮件发送失败：{e}")
+        sys.exit(1)
 
 
 def main():
-    stock_group = {}
-    # 初始化标的分组
-    for s in TARGET_STOCKS:
-        stock_group[s] = []
-    for feed_url in RSS_FEEDS:
-        entries = fetch_rss(feed_url)
-        for entry in entries:
-            link = entry.get("link", "")
-            if not link or link in seen_links:
-                continue
-            seen_links.add(link)
-            title = entry.get("title", "")
-            summary = entry.get("summary", "")
-            ai_result = call_llm_analysis(title, summary)
-            time.sleep(0.3)
-            if not ai_result:
-                continue
-            match_stock = ai_result.get("matched_stock")
-            score = ai_result.get("relevance_score", 0)
-            if match_stock is None or score < RELEVANCE_THRESHOLD:
-                continue
-            # 存入对应标的分组
-            stock_group[match_stock].append({
-                "title": title,
-                "link": link,
-                "score": score,
-                "sentiment": ai_result["sentiment"],
-                "summary": ai_result["brief_summary"]
-            })
-    # 生成Markdown简报
-    md_lines = []
-    md_lines.append("# 每日股票RSS资讯简报")
-    md_lines.append(f"生成时间: {time.strftime('%Y-%m-%d %H:%M:%S')}")
-    has_news = False
-    for stock_name, news_list in stock_group.items():
-        if len(news_list) == 0:
-            continue
-        has_news = True
-        md_lines.append(f"\n## {stock_name}")
-        # 按相关性分数降序排序
-        news_list.sort(key=lambda x: x["score"], reverse=True)
-        for news in news_list:
-            md_lines.append(f"- 【相关性:{news['score']} | {news['sentiment']}】[{news['title']}]({news['link']})")
-            md_lines.append(f"  > {news['summary']}")
-    if not has_news:
-        md_lines.append(f"\n> 今日没有相关性≥{RELEVANCE_THRESHOLD}的资讯")
-    final_md = "\n".join(md_lines)
-    send_email(final_md)
+    check_env()
+
+    all_items = []
+
+    for source in RSS_SOURCES:
+        items = fetch_rss(source)
+        all_items.extend(items)
+        time.sleep(1)
+
+    print(f"全部 RSS 共抓取 {len(all_items)} 条资讯")
+
+    selected = analyze_items(all_items)
+    print(f"最终入选 {len(selected)} 条资讯")
+
+    send_email(selected)
 
 
 if __name__ == "__main__":
     main()
+
