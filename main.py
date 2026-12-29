@@ -7,7 +7,10 @@ from email.mime.text import MIMEText
 from email.utils import formatdate
 import os
 from urllib.parse import quote
-
+print("NOVITA_API_KEY 是否存在：", bool(NOVITA_API_KEY))
+if NOVITA_API_KEY:
+    print("密钥前缀：", NOVITA_API_KEY[:6])
+    print("密钥长度：", len(NOVITA_API_KEY))
 # Cloudflare RSS代理
 PROXY_PREFIX = "https://rss-proxy-stock.fanergy.workers.dev/proxy?url="
 
