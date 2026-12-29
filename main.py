@@ -19,13 +19,13 @@ TARGET_STOCKS = [
 ]
 RELEVANCE_THRESHOLD = 6  # 相关性阈值 >=6才保留
 # Novita API
-NOVITA_API_KEY = os.getenv("NOVITA_API_KEY")
+NOVITA_API_KEY = os.getenv("sk_6P943c7in57M8lrkSvo67z84jL8vn2wuyDXflJUyv3E")
 MODEL_NAME = "qwen/qwen3.8-max"
 API_URL = "https://api.novita.ai/openai/v1/chat/completions"
 # Gmail 邮件配置
-MAIL_USER = os.getenv("GMAIL_USER")
-MAIL_PASS = os.getenv("GMAIL_APP_PASSWORD")
-TARGET_EMAIL = os.getenv("TARGET_EMAIL")
+MAIL_USER = os.getenv("fanergy2100")
+MAIL_PASS = os.getenv("ermouxqxinltvmtm")
+TARGET_EMAIL = os.getenv("fanergy@qq.com")
 # RSS源列表：原有稳定源 + 新增宏观/券商简讯/港股中文源
 RSS_FEEDS = [
     # 原有
