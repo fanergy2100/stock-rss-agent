@@ -301,7 +301,7 @@ def build_email_html(selected):
 
 
 def send_email(selected):
-    """通过 Gmail SMTP 发送邮件。"""
+    """通过 Gmail SMTP 发送邮件，带重试和备用端口。"""
     subject = f"股票 RSS 每日精选：{len(selected)} 条高相关资讯"
     html = build_email_html(selected)
 
@@ -310,15 +310,56 @@ def send_email(selected):
     message["To"] = Header(TARGET_EMAIL, "utf-8")
     message["Subject"] = Header(subject, "utf-8")
 
-    try:
-        server = smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30)
-        server.login(GMAIL_USER, GMAIL_APP_PASSWORD)
-        server.sendmail(GMAIL_USER, [TARGET_EMAIL], message.as_string())
-        server.quit()
-        print("✅ 简报邮件发送完成")
-    except Exception as e:
-        print(f"邮件发送失败：{e}")
-        sys.exit(1)
+    # Gmail 常用 SMTP 配置：
+    # 465: SSL
+    # 587: STARTTLS
+    smtp_configs = [
+        ("smtp.gmail.com", 465, "ssl"),
+        ("smtp.gmail.com", 587, "starttls"),
+    ]
+
+    last_error = None
+
+    for host, port, mode in smtp_configs:
+        for attempt in range(1, 4):
+            server = None
+            try:
+                print(f"尝试连接 Gmail SMTP：{host}:{port}，模式：{mode}，第 {attempt} 次")
+
+                if mode == "ssl":
+                    server = smtplib.SMTP_SSL(host, port, timeout=30)
+                else:
+                    server = smtplib.SMTP(host, port, timeout=30)
+                    server.ehlo()
+                    server.starttls()
+                    server.ehlo()
+
+                server.login(GMAIL_USER, GMAIL_APP_PASSWORD)
+                server.sendmail(
+                    GMAIL_USER,
+                    [TARGET_EMAIL],
+                    message.as_string()
+                )
+                server.quit()
+
+                print("✅ 简报邮件发送完成")
+                return
+
+            except Exception as e:
+                last_error = e
+                print(f"邮件发送失败：{type(e).__name__}: {e}")
+
+                try:
+                    if server is not None:
+                        server.quit()
+                except Exception:
+                    pass
+
+                time.sleep(5)
+
+    print(f"邮件发送最终失败：{last_error}")
+    sys.exit(1)
+
 
 
 def main():
@@ -335,6 +376,13 @@ def main():
 
     selected = analyze_items(all_items)
     print(f"最终入选 {len(selected)} 条资讯")
+
+import json
+
+with open("selected_news.json", "w", encoding="utf-8") as f:
+    json.dump(selected, f, ensure_ascii=False, indent=2)
+
+print("已保存 selected_news.json")
 
     send_email(selected)
 
