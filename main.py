@@ -1,6 +1,7 @@
 import os
 import sys
 import time
+import json
 import smtplib
 import requests
 import feedparser
@@ -11,22 +12,22 @@ from email.header import Header
 # 环境变量读取
 # =========================
 NOVITA_API_KEY = os.getenv("NOVITA_API_KEY", "").strip()
+NOVITA_MODEL = os.getenv("NOVITA_MODEL", "qwen/qwen-2.5-72b-instruct").strip()
 GMAIL_USER = os.getenv("GMAIL_USER", "").strip()
 GMAIL_APP_PASSWORD = os.getenv("GMAIL_APP_PASSWORD", "").strip()
 TARGET_EMAIL = os.getenv("TARGET_EMAIL", "").strip()
 
-# 诊断日志：不要打印完整密钥
 print("NOVITA_API_KEY 是否存在：", bool(NOVITA_API_KEY))
 if NOVITA_API_KEY:
     print("密钥前缀：", NOVITA_API_KEY[:6])
     print("密钥长度：", len(NOVITA_API_KEY))
+print("当前使用模型：", NOVITA_MODEL)
 
 # =========================
 # 配置
 # =========================
 NOVITA_URL = "https://api.novita.ai/openai/v1/chat/completions"
-MODEL = os.getenv("NOVITA_MODEL", "qwen/qwen-2.5-72b-instruct")
-print("当前使用模型：", MODEL)
+
 RSS_SOURCES = [
     {"name": "SCMP", "url": "https://www.scmp.com/rss/feed"},
     {"name": "CNBC", "url": "https://www.cnbc.com/id/100003114/device/rss/rss.html"},
@@ -49,7 +50,6 @@ HEADERS = {
 
 
 def check_env():
-    """检查必需环境变量。"""
     missing = []
 
     if not NOVITA_API_KEY:
@@ -63,12 +63,10 @@ def check_env():
 
     if missing:
         print("缺少以下环境变量：", ", ".join(missing))
-        print("请在 GitHub Secrets 或工作流 env 中配置。")
         sys.exit(1)
 
 
 def fetch_rss(source):
-    """抓取单个 RSS 源。"""
     print(f"【源】{source}")
 
     try:
@@ -111,7 +109,6 @@ def fetch_rss(source):
 
 
 def call_novita(item):
-    """调用 Novita 分析单条资讯，带重试和超时。"""
     prompt = f"""
 你是一名专业的金融市场分析师。请判断下面这条资讯是否与以下主题高度相关：
 港股、中概股、美股、油气、高股息、公募基金、社保基金、年金、A股周期、AI、半导体、自动化投研、宏观经济。
@@ -131,7 +128,7 @@ def call_novita(item):
 """
 
     payload = {
-        "model": MODEL,
+        "model": NOVITA_MODEL,
         "messages": [
             {
                 "role": "system",
@@ -171,7 +168,7 @@ def call_novita(item):
                 return None
 
             if response.status_code == 404:
-                print(f"AI分析失败：404 Not Found，模型可能不存在：{MODEL}")
+                print(f"AI分析失败：404 Not Found，模型可能不存在：{NOVITA_MODEL}")
                 return None
 
             if response.status_code == 429:
@@ -181,7 +178,6 @@ def call_novita(item):
 
             response.raise_for_status()
             data = response.json()
-
             content = data["choices"][0]["message"]["content"]
             return content
 
@@ -203,18 +199,15 @@ def call_novita(item):
 
 
 def parse_ai_result(content):
-    """解析 AI 返回的 JSON。"""
     if not content:
         return None
 
     text = content.strip()
 
-    # 兼容模型偶尔使用 ```json 包裹的情况
     if text.startswith("```"):
         text = text.replace("```json", "").replace("```", "").strip()
 
     try:
-        import json
         result = json.loads(text)
         relevance = int(result.get("relevance", 0))
         reason = str(result.get("reason", "")).strip()
@@ -232,7 +225,6 @@ def parse_ai_result(content):
 
 
 def analyze_items(items):
-    """逐条分析资讯，保留达到阈值的内容。"""
     selected = []
 
     for index, item in enumerate(items, start=1):
@@ -262,7 +254,6 @@ def analyze_items(items):
 
 
 def build_email_html(selected):
-    """生成邮件 HTML。"""
     if not selected:
         return """
         <html>
@@ -301,7 +292,6 @@ def build_email_html(selected):
 
 
 def send_email(selected):
-    """通过 Gmail SMTP 发送邮件，带重试和备用端口。"""
     subject = f"股票 RSS 每日精选：{len(selected)} 条高相关资讯"
     html = build_email_html(selected)
 
@@ -310,9 +300,6 @@ def send_email(selected):
     message["To"] = Header(TARGET_EMAIL, "utf-8")
     message["Subject"] = Header(subject, "utf-8")
 
-    # Gmail 常用 SMTP 配置：
-    # 465: SSL
-    # 587: STARTTLS
     smtp_configs = [
         ("smtp.gmail.com", 465, "ssl"),
         ("smtp.gmail.com", 587, "starttls"),
@@ -361,7 +348,6 @@ def send_email(selected):
     sys.exit(1)
 
 
-
 def main():
     check_env()
 
@@ -377,12 +363,10 @@ def main():
     selected = analyze_items(all_items)
     print(f"最终入选 {len(selected)} 条资讯")
 
-import json
+    with open("selected_news.json", "w", encoding="utf-8") as f:
+        json.dump(selected, f, ensure_ascii=False, indent=2)
 
-with open("selected_news.json", "w", encoding="utf-8") as f:
-    json.dump(selected, f, ensure_ascii=False, indent=2)
-
-print("已保存 selected_news.json")
+    print("已保存 selected_news.json")
 
     send_email(selected)
 
