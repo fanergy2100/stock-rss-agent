@@ -9,7 +9,7 @@ jobs:
   run-task:
     runs-on: ubuntu-latest
     env:
-      API_KEY: ${{ secrets.NOVITA_API_KEY }}
+      NOVITA_API_KEY: ${{ secrets.NOVITA_API_KEY }}
       GMAIL_USER: ${{ secrets.GMAIL_USER }}
       GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
       TARGET_EMAIL: ${{ secrets.TARGET_EMAIL }}
