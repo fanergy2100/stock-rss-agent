@@ -1,14 +1,10 @@
 import os
 import json
 import time
-import ssl
-import socket
-import smtplib
 import requests
 import xml.etree.ElementTree as ET
-from email.mime.multipart import MIMEMultipart
-from email.mime.text import MIMEText
-from email.header import Header
+
+from mailer import send_report
 
 
 # =========================
@@ -16,11 +12,8 @@ from email.header import Header
 # =========================
 
 NOVITA_API_KEY = os.getenv("NOVITA_API_KEY", "").strip()
-NOVITA_MODEL = os.getenv("NOVITA_MODEL", "qwen/qwen-2.5-72b-instruct").strip()
-
-GMAIL_USER = os.getenv("GMAIL_USER", "").strip()
-GMAIL_APP_PASSWORD = os.getenv("GMAIL_APP_PASSWORD", "").strip()
-TARGET_EMAIL = os.getenv("TARGET_EMAIL", "").strip()
+# Secret 未配置时 Actions 会传入空字符串，所以用 or 取默认值
+NOVITA_MODEL = os.getenv("NOVITA_MODEL", "").strip() or "qwen/qwen-2.5-72b-instruct"
 
 RELEVANCE_THRESHOLD = int(os.getenv("RELEVANCE_THRESHOLD", "6"))
 MAX_SELECTED = int(os.getenv("MAX_SELECTED", "30"))
@@ -268,18 +261,10 @@ def save_selected_news(selected):
 
 
 # =========================
-# Gmail 邮件
+# 邮件（QQ SMTP 优先，Resend 备用，见 mailer.py）
 # =========================
 
-def _build_email(selected):
-    sender = GMAIL_USER
-    receiver = TARGET_EMAIL
-
-    msg = MIMEMultipart("alternative")
-    msg["From"] = sender
-    msg["To"] = receiver
-    msg["Subject"] = Header("Stock RSS Daily Brief", "utf-8")
-
+def _build_text(selected):
     lines = []
     lines.append("Stock RSS Daily Brief")
     lines.append("")
@@ -304,147 +289,11 @@ def _build_email(selected):
             lines.append(f"   URL: {url}")
         lines.append("")
 
-    plain_text = "\n".join(lines)
-    msg.attach(MIMEText(plain_text, "plain", "utf-8"))
-    return msg
-
-
-def _diagnose_network(host, port, use_ssl):
-    print(f"\n[SMTP DIAG] 开始诊断 {host}:{port}，模式={'SSL' if use_ssl else 'STARTTLS'}")
-
-    try:
-        ip_list = socket.gethostbyname_ex(host)
-        print(f"[SMTP DIAG] DNS 解析成功：{ip_list[2]}")
-    except Exception as e:
-        print(f"[SMTP DIAG] DNS 解析失败：{type(e).__name__}: {e}")
-        return False
-
-    sock = None
-
-    try:
-        sock = socket.create_connection((host, port), timeout=15)
-        print(f"[SMTP DIAG] TCP 连接成功：{host}:{port}")
-    except Exception as e:
-        print(f"[SMTP DIAG] TCP 连接失败：{type(e).__name__}: {e}")
-        return False
-
-    try:
-        if use_ssl:
-            context = ssl.create_default_context()
-            context.check_hostname = True
-            context.verify_mode = ssl.CERT_REQUIRED
-
-            tls_sock = context.wrap_socket(
-                sock,
-                server_hostname=host
-            )
-
-            print(f"[SMTP DIAG] SSL/TLS 握手成功：{tls_sock.version()}")
-
-            banner = tls_sock.recv(2048)
-            print(f"[SMTP DIAG] 服务器欢迎信息：{banner!r}")
-            tls_sock.close()
-        else:
-            print("[SMTP DIAG] STARTTLS 模式将在 SMTP 连接后进行 TLS 握手")
-            sock.close()
-
-    except Exception as e:
-        print(f"[SMTP DIAG] TLS 握手失败：{type(e).__name__}: {e}")
-        try:
-            sock.close()
-        except Exception:
-            pass
-        return False
-
-    return True
+    return "\n".join(lines)
 
 
 def send_email(selected):
-    if not GMAIL_USER or not GMAIL_APP_PASSWORD or not TARGET_EMAIL:
-        raise RuntimeError(
-            "邮件配置不完整：请检查 GMAIL_USER、GMAIL_APP_PASSWORD、TARGET_EMAIL"
-        )
-
-    msg = _build_email(selected)
-
-    attempts = [
-        ("smtp.gmail.com", 465, True),
-        ("smtp.gmail.com", 587, False),
-    ]
-
-    last_error = None
-
-    for host, port, use_ssl in attempts:
-        for attempt in range(1, 4):
-            print(
-                f"\n尝试连接 Gmail SMTP：{host}:{port}，"
-                f"模式={'ssl' if use_ssl else 'starttls'}，第 {attempt} 次"
-            )
-
-            _diagnose_network(host, port, use_ssl)
-
-            server = None
-
-            try:
-                if use_ssl:
-                    server = smtplib.SMTP_SSL(
-                        host,
-                        port,
-                        timeout=20
-                    )
-                else:
-                    server = smtplib.SMTP(
-                        host,
-                        port,
-                        timeout=20
-                    )
-
-                server.ehlo()
-
-                if not use_ssl:
-                    server.starttls(context=ssl.create_default_context())
-                    server.ehlo()
-
-                print("[SMTP DIAG] 开始登录 Gmail")
-                server.login(GMAIL_USER, GMAIL_APP_PASSWORD)
-                print("[SMTP DIAG] Gmail 登录成功")
-
-                server.sendmail(
-                    GMAIL_USER,
-                    [TARGET_EMAIL],
-                    msg.as_string()
-                )
-
-                print("邮件发送成功")
-                return
-
-            except smtplib.SMTPAuthenticationError as e:
-                last_error = e
-                print(f"邮件认证失败：{e}")
-                print("重点检查：应用密码是否正确、是否开启两步验证、是否被 Gmail 安全策略拦截")
-                break
-
-            except smtplib.SMTPServerDisconnected as e:
-                last_error = e
-                print(f"邮件发送失败：SMTP_SERVER_DISCONNECTED: {e}")
-
-            except Exception as e:
-                last_error = e
-                print(f"邮件发送失败：{type(e).__name__}: {e}")
-
-            finally:
-                if server is not None:
-                    try:
-                        server.quit()
-                    except Exception:
-                        try:
-                            server.close()
-                        except Exception:
-                            pass
-
-            time.sleep(5)
-
-    raise RuntimeError(f"邮件发送最终失败：{last_error}")
+    send_report("Stock RSS Daily Brief", text=_build_text(selected))
 
 
 # =========================
