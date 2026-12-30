@@ -172,12 +172,20 @@ def ask_ai(prompt, max_tokens=4000, retries=3):
                     "temperature": 0.1,
                     "max_tokens": max_tokens,
                 },
-                timeout=150,
+                timeout=300,
             )
             response.raise_for_status()
-            return parse_json(response.json()["choices"][0]["message"]["content"])
+            choice = response.json()["choices"][0]
+            try:
+                return parse_json(choice["message"].get("content"))
+            except ValueError as e:
+                # 推理模型的思考过程也占用输出额度，用完后正文会为空或被截断
+                raise ValueError(f"{e}（finish_reason={choice.get('finish_reason')}，"
+                                 f"max_tokens={max_tokens}）") from e
         except Exception as e:
             last_error = e
+            if isinstance(e, ValueError):
+                max_tokens = min(max_tokens * 2, 16000)  # 下次重试放宽输出额度
             print(f"AI 请求第 {attempt}/{retries} 次失败：{type(e).__name__}: {e}")
             status = getattr(getattr(e, "response", None), "status_code", None)
             if status in (400, 401, 402, 403, 404):
@@ -319,7 +327,7 @@ def merge_duplicates(items):
 
 只输出 JSON：{{"groups": [[1, 5], [3, 8, 9]]}}，没有重复时输出 {{"groups": []}}
 
-{listing}""")
+{listing}""", max_tokens=8000)
         groups = result["groups"]
         if not isinstance(groups, list):
             raise ValueError("groups 格式不正确")
